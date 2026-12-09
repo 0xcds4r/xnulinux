@@ -280,8 +280,8 @@ struct boot_args_v2 {			/* pexpert/arm64/boot.h layout */
  */
 static char *model = "VirtualMac2,1";	/* Apple's own virtual Mac's model identifier */
 module_param(model, charp, 0444);
-/* XNU reads /product/product-soc-name for machdep.cpu.brand_string. Playwright looks for "Apple" there via Node.js. */
-static char *soc_name = "Apple Virtual";
+/* Names for System Information: the chip (/product product-soc-name) and the GPU (the sgx node's "model"). */
+static char *soc_name;
 module_param(soc_name, charp, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */
@@ -586,18 +586,23 @@ _Static_assert(__builtin_offsetof(struct linux64_utcb_req, tpidrro) - __builtin_
  */
 static inline int stop_cas(unsigned old, unsigned new)
 {
-	return __atomic_compare_exchange_n(&stop_state, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+	unsigned cur, fail;
+	__asm__ volatile(
+		"1:	ldaxr	%w[cur], [%[p]]\n"
+		"	cmp	%w[cur], %w[old]\n"
+		"	b.ne	2f\n"
+		"	stlxr	%w[fail], %w[new], [%[p]]\n"
+		"	cbnz	%w[fail], 1b\n"
+		"2:"
+		: [cur] "=&r"(cur), [fail] "=&r"(fail)
+		: [p] "r"(&stop_state), [old] "r"(old), [new] "r"(new)
+		: "cc", "memory");
+	return cur == old;
 }
 static void stop_commit(void)
 {
 	unsigned s;
 	do s = stop_state; while (!(s & STOP_COMMIT) && !stop_cas(s, s | STOP_COMMIT));
-}
-static void kick_other_cpus(int me)
-{
-	for (int c = 0; c < cpus; c++)
-		if (c != me && (c == 0 || cpu_running[c]))
-			fki_kick_cpu(c);
 }
 static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 {
@@ -609,7 +614,9 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 		if (s & STOP_COMMIT) return 1;
 	} while (!stop_cas(s, s + 1));
 	last_active = (s & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
-	kick_other_cpus(me);
+	for (int c = 0; c < cpus; c++)
+		if (c != me && (c == 0 || cpu_running[c]))
+			fki_kick_cpu(c);
 	end = fki_counter() + fki_counter_frequency() / 500;	/* 2 ms */
 	for (;;) {
 		unsigned parked, active;
@@ -620,7 +627,9 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 		active = (s & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
 		if (active != last_active) {
 			last_active = active;
-			kick_other_cpus(me);
+			for (int c = 0; c < cpus; c++)
+				if (c != me && (c == 0 || cpu_running[c]))
+					fki_kick_cpu(c);
 		}
 		if (parked >= active) { stop_cas(s, s | STOP_COMMIT); continue; }
 		if (fki_counter() > end && stop_cas(s, s - 1)) return 0;
@@ -721,15 +730,6 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	hot->upcalls++;
 	hot->last_call = call;
 	hot->in_xnu_state = 0;
-	/*
-	 * The loading task (XNU's CPU 0) is being killed, as systemd does at shutdown: end the run as a stop would. Its file
-	 * I/O fails with -EINTR from now on, and the kill cannot complete before insmod returns, so a run left going would
-	 * hold the shutdown until systemd's stop timeout. (The secondary CPUs' kernel threads take no signals.)
-	 */
-	if (!*(volatile int *)&stop_run && fki_fatal_signal_pending()) {
-		stop_run = 1;
-		logs("xnu: the loading task got a fatal signal: stopping the run");
-	}
 	if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* the host asked the run to end (scripts/xnulinux-boot.sh stop): XNU is abandoned here */
 		logs("xnu: run stopped by the host (stop_run)");
 		return 1;
@@ -753,11 +753,9 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	hot->in_call = 0;
 	if (do_perf)
 		acct_add(call, fki_counter() - t0);
-	if (r) {
-		WRITE_ONCE(stop_run, 1);	/* this CPU ends the run by itself (a panic, a failed assert) */
-		stop_commit();
-		kick_other_cpus(linux_cpu_of_slot[in_s]);
-	} else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
+	if (r)
+		stop_commit();		/* this CPU ends the run by itself (a panic, a failed assert) */
+	else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
 	}
